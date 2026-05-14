@@ -35,11 +35,12 @@ from config import CFG   # imported last — exits early if config is invalid
 # Prevents two cron instances from running simultaneously.
 # Stored alongside the local manifest DB for convenience.
 
-_LOCK_PATH = os.path.join(
-    os.path.dirname(os.path.abspath(CFG["db_local_path"])),
-    "telegram-backup.lock",
-)
+# _LOCK_PATH = os.path.join(
+#     os.path.dirname(os.path.abspath(CFG["db_local_path"])),
+#     "telegram-backup.lock",
+# )
 
+_LOCK_PATH = os.path.expanduser("~/telecloud.lock")
 
 class _Lock:
     """
