@@ -22,6 +22,7 @@ from pathlib import Path
 from cryptography.fernet import Fernet
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError
+from tqdm import tqdm
 
 import manifest
 from config import CFG
@@ -95,13 +96,34 @@ async def _send_file(
         f"size:    {record.size:,} bytes"
     )
 
-    msg = await client.send_file(
-        CFG["tg_channel_id"],
-        tmp_path,
-        caption=caption,
-        force_document=True,   # never re-compress as photo/video
-        silent=True,           # no notification ping in the channel
-    )
+    file_name = Path(record.file_path).name
+    enc_size  = Path(tmp_path).stat().st_size
+
+    with tqdm(
+        total=enc_size,
+        unit="B",
+        unit_scale=True,
+        unit_divisor=1024,
+        desc=f"  ↑ {file_name}",
+        leave=False,
+        dynamic_ncols=True,
+    ) as pbar:
+        last_sent = 0
+
+        def _progress(current: int, total: int) -> None:
+            nonlocal last_sent
+            pbar.update(current - last_sent)
+            last_sent = current
+
+        msg = await client.send_file(
+            CFG["tg_channel_id"],
+            tmp_path,
+            caption=caption,
+            force_document=True,   # never re-compress as photo/video
+            silent=True,           # no notification ping in the channel
+            progress_callback=_progress,
+        )
+
     return msg.id
 
 
@@ -210,13 +232,23 @@ async def upload_all_async(records: list[FileRecord]) -> dict:
         total = len(records)
         print(f"[uploader] Starting upload of {total} file(s)…")
 
-        for i, record in enumerate(records, 1):
-            print(f"[uploader] [{i}/{total}] {record.file_path}")
-            ok = await _upload_with_retry(client, fernet, record)
-            if ok:
-                success_count += 1
-            else:
-                failed_paths.append(record.file_path)
+        with tqdm(
+            total=total,
+            unit="file",
+            desc="Uploading",
+            dynamic_ncols=True,
+        ) as batch_bar:
+            for i, record in enumerate(records, 1):
+                file_name = Path(record.file_path).name
+                batch_bar.set_postfix_str(file_name, refresh=True)
+                ok = await _upload_with_retry(client, fernet, record)
+                if ok:
+                    success_count += 1
+                    batch_bar.set_postfix_str(f"{file_name} ✓", refresh=True)
+                else:
+                    failed_paths.append(record.file_path)
+                    batch_bar.set_postfix_str(f"{file_name} ✗", refresh=True)
+                batch_bar.update(1)
 
     failed_count = len(failed_paths)
     print(

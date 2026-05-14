@@ -14,3 +14,6 @@ psycopg2-binary>=2.9.9
 
 # YAML config parsing
 PyYAML>=6.0.1
+
+# Progress bars
+tqdm>=4.66.0
