@@ -1,0 +1,7 @@
+.venv
+config.yaml
+keyfile
+data
+tmp
+*.session
+manifest.db

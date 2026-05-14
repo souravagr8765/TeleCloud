@@ -1,0 +1,16 @@
+# requirements.txt — Telegram Backup
+# Install with:
+#   pip install -r requirements.txt --break-system-packages   (Linux / Termux)
+#   pip install -r requirements.txt                           (virtualenv)
+
+# Telegram client
+telethon>=1.36.0
+
+# Encryption
+cryptography>=42.0.0
+
+# PostgreSQL (remote DB sync — not needed if running local-only)
+psycopg2-binary>=2.9.9
+
+# YAML config parsing
+PyYAML>=6.0.1

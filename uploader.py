@@ -1,0 +1,240 @@
+"""
+uploader.py — Encrypts files and uploads them to Telegram.
+
+Flow for each FileRecord:
+  1. Read the file into memory in chunks and encrypt with Fernet.
+  2. Write the encrypted blob to a temp file (CFG["temp_dir"]).
+  3. Send the temp file to the Telegram channel via Telethon.
+  4. On success → manifest.upsert() to record the upload.
+  5. Always delete the temp file, success or failure.
+
+The Telethon client is created once and reused for the whole batch.
+Retries (CFG["retry_attempts"]) are applied per file with exponential
+back-off so a flaky connection doesn't abort the entire run.
+"""
+
+import os
+import time
+import asyncio
+import tempfile
+from pathlib import Path
+
+from cryptography.fernet import Fernet
+from telethon import TelegramClient
+from telethon.errors import FloodWaitError
+
+import manifest
+from config import CFG
+from scanner import FileRecord
+
+
+# ── Encryption ────────────────────────────────────────────────────────────────
+
+def _load_fernet() -> Fernet:
+    """Load the Fernet key from CFG["keyfile"]. config.py already confirmed it exists."""
+    with open(CFG["keyfile"], "rb") as f:
+        key = f.read().strip()
+    return Fernet(key)
+
+
+def _encrypt_to_temp(fernet: Fernet, record: FileRecord) -> str:
+    """
+    Read *record.file_path* in 64 KB chunks, encrypt the full content,
+    and write it to a uniquely-named temp file in CFG["temp_dir"].
+
+    Returns the path of the temp file.
+    Raises OSError / PermissionError if the source file can't be read.
+    """
+    # Read source
+    chunks = []
+    with open(record.file_path, "rb") as src:
+        while chunk := src.read(65536):
+            chunks.append(chunk)
+    plaintext = b"".join(chunks)
+
+    ciphertext = fernet.encrypt(plaintext)
+
+    # Write to temp — use the original filename as a suffix so Telegram
+    # preserves a recognisable name in the channel (it strips the path).
+    original_name = Path(record.file_path).name
+    fd, tmp_path = tempfile.mkstemp(
+        suffix=f"__{original_name}.enc",
+        dir=CFG["temp_dir"],
+    )
+    try:
+        with os.fdopen(fd, "wb") as dst:
+            dst.write(ciphertext)
+    except Exception:
+        os.unlink(tmp_path)
+        raise
+
+    return tmp_path
+
+
+# ── Telegram upload ───────────────────────────────────────────────────────────
+
+async def _send_file(
+    client: TelegramClient,
+    tmp_path: str,
+    record: FileRecord,
+) -> int:
+    """
+    Upload *tmp_path* to the configured Telegram channel.
+
+    The caption encodes enough metadata to identify the file without
+    decrypting it:
+        device  | original path | sha256 (first 16 chars) | size in bytes
+
+    Returns the Telegram message ID of the sent file.
+    """
+    caption = (
+        f"[tg-backup]\n"
+        f"device:  {record.device_id}\n"
+        f"path:    {record.file_path}\n"
+        f"sha256:  {record.sha256[:16]}…\n"
+        f"size:    {record.size:,} bytes"
+    )
+
+    msg = await client.send_file(
+        CFG["tg_channel_id"],
+        tmp_path,
+        caption=caption,
+        force_document=True,   # never re-compress as photo/video
+        silent=True,           # no notification ping in the channel
+    )
+    return msg.id
+
+
+# ── Retry wrapper ─────────────────────────────────────────────────────────────
+
+async def _upload_with_retry(
+    client: TelegramClient,
+    fernet: Fernet,
+    record: FileRecord,
+) -> bool:
+    """
+    Attempt to encrypt + upload one FileRecord up to CFG["retry_attempts"] times.
+
+    Back-off schedule: 2s → 4s → 8s → … (doubles each attempt).
+    FloodWaitError is handled specially: we sleep exactly as long as
+    Telegram tells us to, then that attempt does NOT count as a failure.
+
+    Returns True on success, False if all attempts are exhausted.
+    """
+    attempts  = CFG["retry_attempts"]
+    backoff   = 2.0   # seconds before first retry
+
+    for attempt in range(1, attempts + 1):
+        tmp_path = None
+        try:
+            # ── Step 1: encrypt ───────────────────────────────────────────
+            tmp_path = _encrypt_to_temp(fernet, record)
+
+            # ── Step 2: upload ────────────────────────────────────────────
+            msg_id = await _send_file(client, tmp_path, record)
+
+            # ── Step 3: record in manifest ────────────────────────────────
+            manifest.upsert(
+                file_path      = record.file_path,
+                device_id      = record.device_id,
+                size           = record.size,
+                mtime          = record.mtime,
+                sha256         = record.sha256,
+                telegram_msg_id = msg_id,
+            )
+
+            print(f"[uploader] ✓ {record.file_path}  (msg_id={msg_id})")
+            return True
+
+        except FloodWaitError as e:
+            # Telegram rate-limit: sleep the required time then retry
+            # without counting this as a failed attempt.
+            print(f"[uploader] FloodWait {e.seconds}s — sleeping…")
+            await asyncio.sleep(e.seconds + 1)
+
+        except (OSError, PermissionError) as e:
+            # Source file gone or unreadable — no point retrying.
+            print(f"[uploader] ✗ Cannot read {record.file_path}: {e}")
+            return False
+
+        except Exception as e:
+            print(
+                f"[uploader] ✗ Attempt {attempt}/{attempts} failed for "
+                f"{record.file_path}: {type(e).__name__}: {e}"
+            )
+            if attempt < attempts:
+                await asyncio.sleep(backoff)
+                backoff *= 2
+
+        finally:
+            # Always clean up the temp file
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    print(f"[uploader] ✗ Giving up on {record.file_path} after {attempts} attempts.")
+    return False
+
+
+# ── Public API ────────────────────────────────────────────────────────────────
+
+async def upload_all_async(records: list[FileRecord]) -> dict:
+    """
+    Upload every FileRecord in *records* sequentially using a single
+    Telethon client session.
+
+    Returns a summary dict:
+        {
+            "total":   int,
+            "success": int,
+            "failed":  int,
+            "failed_paths": [str, ...]   # paths that didn't make it
+        }
+    """
+    if not records:
+        print("[uploader] Nothing to upload.")
+        return {"total": 0, "success": 0, "failed": 0, "failed_paths": []}
+
+    fernet = _load_fernet()
+
+    success_count = 0
+    failed_paths: list[str] = []
+
+    async with TelegramClient(
+        CFG["tg_session_name"],
+        CFG["tg_api_id"],
+        CFG["tg_api_hash"],
+    ) as client:
+        total = len(records)
+        print(f"[uploader] Starting upload of {total} file(s)…")
+
+        for i, record in enumerate(records, 1):
+            print(f"[uploader] [{i}/{total}] {record.file_path}")
+            ok = await _upload_with_retry(client, fernet, record)
+            if ok:
+                success_count += 1
+            else:
+                failed_paths.append(record.file_path)
+
+    failed_count = len(failed_paths)
+    print(
+        f"[uploader] Finished — "
+        f"success={success_count}, failed={failed_count}, total={total}"
+    )
+
+    return {
+        "total":        total,
+        "success":      success_count,
+        "failed":       failed_count,
+        "failed_paths": failed_paths,
+    }
+
+
+def upload_all(records: list[FileRecord]) -> dict:
+    """
+    Synchronous wrapper around upload_all_async.
+    main.py calls this — no need to manage an event loop there.
+    """
+    return asyncio.run(upload_all_async(records))
