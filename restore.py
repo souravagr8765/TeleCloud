@@ -23,6 +23,7 @@ import sys
 import asyncio
 import argparse
 import time
+import traceback
 from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -30,6 +31,7 @@ from telethon import TelegramClient
 from telethon.tl.types import Message
 
 import manifest
+from db_bridge import DatabaseBridge
 from config import CFG
 
 
@@ -299,8 +301,15 @@ examples:
 
 
 def main() -> None:
-    # Ensure local manifest DB exists
-    manifest.init_db()
+    # Initialize Database Bridge
+    try:
+        bridge = DatabaseBridge("config.yaml")
+        manifest.set_bridge(bridge)
+        manifest.init_db()
+    except Exception as e:
+        print(f"[restore] FATAL: Could not initialise database bridge: {e}")
+        traceback.print_exc()
+        sys.exit(1)
 
     args = _parse_args()
     out_dir = os.path.abspath(args.out)

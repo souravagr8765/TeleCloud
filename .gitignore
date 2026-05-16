@@ -4,4 +4,6 @@ keyfile
 data
 tmp
 *.session
-manifest.db
+manifest.db*
+__pycache__
+legacy

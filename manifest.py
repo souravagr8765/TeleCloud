@@ -4,14 +4,15 @@ Tracks all uploaded files. All other modules use this as the single
 interface to the local DB — no raw SQL anywhere else.
 """
 
-import os
-import sqlite3
 import hashlib
 import time
-from typing import Optional
+from typing import Optional, Any
 
-from config import CFG
+from sqlalchemy import text
+from db_bridge import DatabaseBridge
 
+# Global bridge instance, set by main.py
+_BRIDGE: Optional[DatabaseBridge] = None
 
 # ── Schema ───────────────────────────────────────────────────────────────────
 
@@ -34,26 +35,32 @@ CREATE INDEX IF NOT EXISTS idx_sha256 ON manifest (sha256);
 """
 
 
-# ── Connection ────────────────────────────────────────────────────────────────
+# ── Initialization ────────────────────────────────────────────────────────────
 
-def _connect() -> sqlite3.Connection:
-    con = sqlite3.connect(CFG["db_local_path"])
-    con.row_factory = sqlite3.Row       # rows accessible as dicts
-    con.execute("PRAGMA journal_mode=WAL")  # safe for concurrent reads
-    return con
+def set_bridge(bridge: DatabaseBridge) -> None:
+    """Set the global database bridge instance."""
+    global _BRIDGE
+    _BRIDGE = bridge
 
 
 def init_db() -> None:
     """Create tables and indexes if they don't exist yet. Call once at startup."""
-    with _connect() as con:
-        con.execute(_CREATE_TABLE)
-        con.execute(_CREATE_INDEX)
+    if not _BRIDGE:
+        raise RuntimeError("Database bridge not initialized in manifest.py")
+
+    # Initializing schema on all active databases
+    _BRIDGE.execute_on_all(_CREATE_TABLE)
+    _BRIDGE.execute_on_all(_CREATE_INDEX)
 
 
 # ── Row helpers ───────────────────────────────────────────────────────────────
 
-def _row_to_dict(row: sqlite3.Row) -> dict:
-    return dict(row) if row else None
+def _row_to_dict(row: Any) -> Optional[dict]:
+    """Convert a SQLAlchemy Row to a dictionary."""
+    if not row:
+        return None
+    # row._mapping provides a dict-like view of the row
+    return dict(row._mapping)
 
 
 # ── Read operations ───────────────────────────────────────────────────────────
@@ -64,12 +71,12 @@ def get_by_path(file_path: str, device_id: str) -> Optional[dict]:
     Returns dict or None if not found.
     Used by scanner to check mtime+size before hashing.
     """
-    with _connect() as con:
-        row = con.execute(
-            "SELECT * FROM manifest WHERE file_path = ? AND device_id = ?",
-            (file_path, device_id)
-        ).fetchone()
-    return _row_to_dict(row)
+    if not _BRIDGE:
+        return None
+
+    query = "SELECT * FROM manifest WHERE file_path = :file_path AND device_id = :device_id"
+    rows = _BRIDGE.query_local(query, {"file_path": file_path, "device_id": device_id})
+    return _row_to_dict(rows[0]) if rows else None
 
 
 def get_by_sha256(sha256: str) -> Optional[dict]:
@@ -77,56 +84,59 @@ def get_by_sha256(sha256: str) -> Optional[dict]:
     Check if a file with this hash was already uploaded by ANY device.
     Returns dict or None. Used for cross-device deduplication.
     """
-    with _connect() as con:
-        row = con.execute(
-            "SELECT * FROM manifest WHERE sha256 = ?",
-            (sha256,)
-        ).fetchone()
-    return _row_to_dict(row)
+    if not _BRIDGE:
+        return None
+
+    query = "SELECT * FROM manifest WHERE sha256 = :sha256"
+    rows = _BRIDGE.query_local(query, {"sha256": sha256})
+    return _row_to_dict(rows[0]) if rows else None
 
 
 def get_row_count() -> int:
-    """Total number of rows in the manifest. Used by db_sync for comparison."""
-    with _connect() as con:
-        count = con.execute("SELECT COUNT(*) FROM manifest").fetchone()[0]
-    return count
+    """Total number of rows in the manifest. Used for comparison."""
+    if not _BRIDGE:
+        return 0
+
+    query = "SELECT COUNT(*) FROM manifest"
+    rows = _BRIDGE.query_local(query)
+    # The first column of the first row
+    return rows[0][0] if rows else 0
 
 
 def get_last_row() -> Optional[dict]:
     """
     Fetch the most recently uploaded row (by uploaded_at).
-    Used by db_sync as a spot-check / integrity anchor.
     """
-    with _connect() as con:
-        row = con.execute(
-            "SELECT * FROM manifest ORDER BY uploaded_at DESC LIMIT 1"
-        ).fetchone()
-    return _row_to_dict(row)
+    if not _BRIDGE:
+        return None
+
+    query = "SELECT * FROM manifest ORDER BY uploaded_at DESC LIMIT 1"
+    rows = _BRIDGE.query_local(query)
+    return _row_to_dict(rows[0]) if rows else None
 
 
 def get_all_rows() -> list[dict]:
     """
     Fetch every row ordered by uploaded_at ASC.
-    Used by db_sync when a full re-download or push is needed.
     """
-    with _connect() as con:
-        rows = con.execute(
-            "SELECT * FROM manifest ORDER BY uploaded_at ASC"
-        ).fetchall()
-    return [dict(r) for r in rows]
+    if not _BRIDGE:
+        return []
+
+    query = "SELECT * FROM manifest ORDER BY uploaded_at ASC"
+    rows = _BRIDGE.query_local(query)
+    return [dict(r._mapping) for r in rows]
 
 
 def get_rows_after(uploaded_at: float) -> list[dict]:
     """
     Fetch rows uploaded after a given timestamp.
-    Used by db_sync to push local-only rows to online DBs.
     """
-    with _connect() as con:
-        rows = con.execute(
-            "SELECT * FROM manifest WHERE uploaded_at > ? ORDER BY uploaded_at ASC",
-            (uploaded_at,)
-        ).fetchall()
-    return [dict(r) for r in rows]
+    if not _BRIDGE:
+        return []
+
+    query = "SELECT * FROM manifest WHERE uploaded_at > :uploaded_at ORDER BY uploaded_at ASC"
+    rows = _BRIDGE.query_local(query, {"uploaded_at": uploaded_at})
+    return [dict(r._mapping) for r in rows]
 
 
 # ── Write operations ──────────────────────────────────────────────────────────
@@ -143,22 +153,32 @@ def upsert(
     Insert a new row or overwrite the existing one for this (file_path, device_id).
     Called after every successful upload.
     """
+    if not _BRIDGE:
+        return
+
     uploaded_at = time.time()
-    with _connect() as con:
-        con.execute(
-            """
-            INSERT INTO manifest
-                (file_path, device_id, size, mtime, sha256, telegram_msg_id, uploaded_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(file_path, device_id) DO UPDATE SET
-                size            = excluded.size,
-                mtime           = excluded.mtime,
-                sha256          = excluded.sha256,
-                telegram_msg_id = excluded.telegram_msg_id,
-                uploaded_at     = excluded.uploaded_at
-            """,
-            (file_path, device_id, size, mtime, sha256, telegram_msg_id, uploaded_at)
-        )
+
+    query = """
+    INSERT INTO manifest
+        (file_path, device_id, size, mtime, sha256, telegram_msg_id, uploaded_at)
+    VALUES (:file_path, :device_id, :size, :mtime, :sha256, :telegram_msg_id, :uploaded_at)
+    ON CONFLICT(file_path, device_id) DO UPDATE SET
+        size            = EXCLUDED.size,
+        mtime           = EXCLUDED.mtime,
+        sha256          = EXCLUDED.sha256,
+        telegram_msg_id = EXCLUDED.telegram_msg_id,
+        uploaded_at     = EXCLUDED.uploaded_at
+    """
+
+    _BRIDGE.execute_on_all(query, {
+        "file_path": file_path,
+        "device_id": device_id,
+        "size": size,
+        "mtime": mtime,
+        "sha256": sha256,
+        "telegram_msg_id": telegram_msg_id,
+        "uploaded_at": uploaded_at
+    })
 
 
 def insert_row(row: dict) -> None:
@@ -166,34 +186,29 @@ def insert_row(row: dict) -> None:
     Insert a raw row dict (e.g. received from online DB during sync).
     Skips if the exact (file_path, device_id) already exists locally.
     """
-    with _connect() as con:
-        con.execute(
-            """
-            INSERT OR IGNORE INTO manifest
-                (file_path, device_id, size, mtime, sha256, telegram_msg_id, uploaded_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                row["file_path"],
-                row["device_id"],
-                row["size"],
-                row["mtime"],
-                row["sha256"],
-                row["telegram_msg_id"],
-                row["uploaded_at"],
-            )
-        )
+    if not _BRIDGE:
+        return
+
+    query = """
+    INSERT INTO manifest
+        (file_path, device_id, size, mtime, sha256, telegram_msg_id, uploaded_at)
+    VALUES (:file_path, :device_id, :size, :mtime, :sha256, :telegram_msg_id, :uploaded_at)
+    ON CONFLICT (file_path, device_id) DO NOTHING
+    """
+
+    _BRIDGE.execute_on_all(query, row)
 
 
 def drop_and_recreate() -> None:
     """
     Wipe the local manifest entirely and recreate empty tables.
-    Called by db_sync when a full re-download from online is needed.
     """
-    with _connect() as con:
-        con.execute("DROP TABLE IF EXISTS manifest")
-        con.execute(_CREATE_TABLE)
-        con.execute(_CREATE_INDEX)
+    if not _BRIDGE:
+        return
+
+    _BRIDGE.execute_on_all("DROP TABLE IF EXISTS manifest")
+    _BRIDGE.execute_on_all(_CREATE_TABLE)
+    _BRIDGE.execute_on_all(_CREATE_INDEX)
 
 
 # ── Checksum utility (used by scanner) ───────────────────────────────────────

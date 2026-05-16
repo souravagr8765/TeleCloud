@@ -3,10 +3,10 @@ main.py — Orchestrates the full backup pipeline.
 
 Run order:
   1. Acquire a lockfile — abort if another instance is already running.
-  2. Initialise the local SQLite manifest (CREATE TABLE IF NOT EXISTS).
-  3. Scan watched folders → list of FileRecords that need uploading.
-  4. Upload each FileRecord to Telegram (encrypt → send → record).
-  5. Sync local manifest ↔ Neon + Nhost PostgreSQL.
+  2. Initialise the Database Bridge (connects to all DBs).
+  3. Initialise the local SQLite manifest (CREATE TABLE IF NOT EXISTS).
+  4. Scan watched folders → list of FileRecords that need uploading.
+  5. Upload each FileRecord to Telegram (encrypt → send → record).
   6. Release the lock and print a final summary.
 
 Designed to be called by cron:
@@ -27,19 +27,11 @@ import traceback
 import manifest
 import scanner
 import uploader
-import db_sync
+from db_bridge import DatabaseBridge
 from config import CFG   # imported last — exits early if config is invalid
 
 
 # ── Lock file ─────────────────────────────────────────────────────────────────
-# Prevents two cron instances from running simultaneously.
-# Stored alongside the local manifest DB for convenience.
-
-# _LOCK_PATH = os.path.join(
-#     os.path.dirname(os.path.abspath(CFG["db_local_path"])),
-#     "telegram-backup.lock",
-# )
-
 _LOCK_PATH = os.path.expanduser("~/telecloud.lock")
 
 class _Lock:
@@ -102,13 +94,16 @@ def run() -> int:
     _print_banner(f"telegram-backup  —  device: {CFG['device_id']}")
     print(f"[main] Run started at {time.strftime('%Y-%m-%d %H:%M:%S')}")
 
-    # ── Step 1: init local DB ─────────────────────────────────────────────────
-    print("\n[main] Step 1/4 — Initialising local manifest database…")
+    # ── Step 1: Initialise Database Bridge ─────────────────────────────────────
+    print("\n[main] Step 1/4 — Initialising Database Bridge…")
     try:
+        bridge = DatabaseBridge("config.yaml")
+        manifest.set_bridge(bridge)
         manifest.init_db()
-        print(f"[main] Manifest DB ready: {CFG['db_local_path']}")
+        print(f"[main] Database Bridge and Manifest ready.")
     except Exception as e:
-        print(f"[main] FATAL: Could not initialise manifest DB: {e}")
+        print(f"[main] FATAL: Could not initialise database bridge: {e}")
+        traceback.print_exc()
         return 1
 
     # ── Step 2: scan ──────────────────────────────────────────────────────────
@@ -139,15 +134,10 @@ def run() -> int:
     else:
         print("\n[main] Step 3/4 — Upload skipped (nothing to do).")
 
-    # ── Step 4: sync ──────────────────────────────────────────────────────────
-    print("\n[main] Step 4/4 — Syncing manifest with remote databases…")
-    try:
-        sync_summary = db_sync.sync()
-    except Exception as e:
-        # Sync failure is non-fatal — local manifest is the source of truth.
-        print(f"[main] WARNING: db_sync crashed unexpectedly: {e}")
-        traceback.print_exc()
-        sync_summary = {}
+    # ── Step 4: Syncing ───────────────────────────────────────────────────────
+    # The bridge handles initial sync on creation. 
+    # Real-time writes are handled by manifest.upsert calling bridge.execute_on_all.
+    print("\n[main] Step 4/4 — Real-time sync active (writes propagate to all providers).")
 
     # ── Final summary ─────────────────────────────────────────────────────────
     elapsed = time.monotonic() - wall_start
@@ -164,15 +154,6 @@ def run() -> int:
         print("\n  Failed files (will retry next run):")
         for path in upload_summary["failed_paths"]:
             print(f"    • {path}")
-
-    if sync_summary:
-        print()
-        for name, r in sync_summary.items():
-            status = "✓" if r["ok"] else "✗"
-            print(
-                f"  DB sync [{name}] {status}  "
-                f"pushed={r['pushed']}  pulled={r['pulled']}"
-            )
 
     print()
     return 0

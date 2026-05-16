@@ -9,7 +9,8 @@ telethon>=1.36.0
 # Encryption
 cryptography>=42.0.0
 
-# PostgreSQL (remote DB sync — not needed if running local-only)
+# Database (SQLAlchemy handles SQLite + PostgreSQL)
+sqlalchemy>=2.0.0
 psycopg2-binary>=2.9.9
 
 # YAML config parsing
