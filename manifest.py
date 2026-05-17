@@ -30,8 +30,13 @@ CREATE TABLE IF NOT EXISTS manifest (
 """
 
 # Index on sha256 for fast deduplication checks across devices
-_CREATE_INDEX = """
+_CREATE_INDEX_SHA = """
 CREATE INDEX IF NOT EXISTS idx_sha256 ON manifest (sha256);
+"""
+
+# Index on file_path for fast searching
+_CREATE_INDEX_PATH = """
+CREATE INDEX IF NOT EXISTS idx_file_path ON manifest (file_path);
 """
 
 
@@ -50,7 +55,8 @@ def init_db() -> None:
 
     # Initializing schema on all active databases
     _BRIDGE.execute_on_all(_CREATE_TABLE)
-    _BRIDGE.execute_on_all(_CREATE_INDEX)
+    _BRIDGE.execute_on_all(_CREATE_INDEX_SHA)
+    _BRIDGE.execute_on_all(_CREATE_INDEX_PATH)
 
 
 # ── Row helpers ───────────────────────────────────────────────────────────────
@@ -139,6 +145,18 @@ def get_rows_after(uploaded_at: float) -> list[dict]:
     return [dict(r._mapping) for r in rows]
 
 
+def search_by_path(term: str) -> list[dict]:
+    """
+    Search for files containing the given term in their path (case-insensitive).
+    """
+    if not _BRIDGE:
+        return []
+
+    query = "SELECT * FROM manifest WHERE LOWER(file_path) LIKE LOWER(:term) ORDER BY uploaded_at ASC"
+    rows = _BRIDGE.query_local(query, {"term": f"%{term}%"})
+    return [dict(r._mapping) for r in rows]
+
+
 # ── Write operations ──────────────────────────────────────────────────────────
 
 def upsert(
@@ -208,7 +226,8 @@ def drop_and_recreate() -> None:
 
     _BRIDGE.execute_on_all("DROP TABLE IF EXISTS manifest")
     _BRIDGE.execute_on_all(_CREATE_TABLE)
-    _BRIDGE.execute_on_all(_CREATE_INDEX)
+    _BRIDGE.execute_on_all(_CREATE_INDEX_SHA)
+    _BRIDGE.execute_on_all(_CREATE_INDEX_PATH)
 
 
 # ── Checksum utility (used by scanner) ───────────────────────────────────────

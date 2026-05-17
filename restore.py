@@ -65,11 +65,9 @@ def _decrypt(fernet: Fernet, ciphertext: bytes, file_path: str) -> bytes | None:
 def _search_manifest(term: str) -> list[dict]:
     """
     Return manifest rows whose file_path contains *term* (case-insensitive).
-    Searches across all devices.
+    Searches across all devices using database-level filtering.
     """
-    term_lower = term.lower()
-    all_rows = manifest.get_all_rows()
-    return [r for r in all_rows if term_lower in r["file_path"].lower()]
+    return manifest.search_by_path(term)
 
 
 def _all_rows() -> list[dict]:
