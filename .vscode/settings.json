@@ -1,0 +1,12 @@
+{
+    "sqltools.connections": [
+        {
+            "ssh": "Disabled",
+            "previewLimit": 50,
+            "server": "localhost",
+            "driver": "PostgreSQL",
+            "name": "nhost",
+            "connectString": "postgres://postgres:Souravagr1245@kcvduvjeuqxdhbtkfkda.db.ap-south-1.nhost.run:5432/kcvduvjeuqxdhbtkfkda"
+        }
+    ]
+}

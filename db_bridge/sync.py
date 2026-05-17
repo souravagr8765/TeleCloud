@@ -78,11 +78,22 @@ class SyncManager:
         metadata = MetaData()
         master_table = Table(table_name, metadata, autoload_with=master_engine)
         
-        # Determine Primary Key or ordering column
-        pk_cols = [c.name for c in master_table.primary_key.columns]
-        order_col = pk_cols[0] if pk_cols else master_table.columns.keys()[0]
+        # Ensure table exists in target
+        inspector = inspect(target_engine)
+        if table_name not in inspector.get_table_names():
+            print(f"Table '{table_name}' not found in '{target_name}'. Creating from scratch...")
+            try:
+                master_table.create(target_engine)
+                target_rows = 0 # Reset target rows as table was just created
+            except Exception as e:
+                print(f"Failed to create table '{table_name}' in '{target_name}': {e}")
+                return
+
+        order_col = [c.name for c in master_table.primary_key.columns]
+        order_col = order_col[0] if order_col else master_table.columns.keys()[0]
 
         if target_rows > 0:
+            # ... rest of the logic ...
             # Check the last row of target
             # For simplicity, we assume ordering by PK or first col
             with master_engine.connect() as m_conn:
