@@ -6,9 +6,8 @@ Run order:
   1. Acquire a lockfile — abort if another instance is already running.
   2. Initialise the Database Bridge (connects to all DBs).
   3. Initialise the local SQLite manifest (CREATE TABLE IF NOT EXISTS).
-  4. Scan watched folders → list of FileRecords that need uploading.
-  5. Upload each FileRecord to Telegram (encrypt → send → record).
-  6. Release the lock and print a final summary.
+  4. Scan watched folders (background thread) while uploading (main thread).
+  5. Release the lock and print a final summary.
 
 Designed to be called by cron:
     */30 * * * * /usr/bin/python3 /path/to/telegram-backup/main.py
@@ -19,11 +18,14 @@ Exit codes:
     2 — unexpected fatal exception during pipeline
 """
 
+from logger import logger
 import os
 import sys
 import time
 import fcntl
 import traceback
+import threading
+import asyncio
 
 import manifest
 import scanner
@@ -31,6 +33,7 @@ import uploader
 from db_bridge import DatabaseBridge
 from config import CFG   # imported last — exits early if config is invalid
 
+log = logger.getLogger("main")
 
 # ── Lock file ─────────────────────────────────────────────────────────────────
 _LOCK_PATH = os.path.expanduser("~/telecloud.lock")
@@ -79,9 +82,9 @@ def _fmt_duration(seconds: float) -> str:
 
 def _print_banner(title: str) -> None:
     line = "─" * 60
-    print(f"\n{line}")
-    print(f"  {title}")
-    print(line)
+    log.info(f"\n{line}")
+    log.info(f"  {title}")
+    log.info(line)
 
 
 # ── Pipeline ──────────────────────────────────────────────────────────────────
@@ -93,61 +96,69 @@ def run() -> int:
     wall_start = time.monotonic()
 
     _print_banner(f"telegram-backup  —  device: {CFG['device_id']}")
-    print(f"[main] Run started at {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    log.info(f"Run started at {time.strftime('%Y-%m-%d %H:%M:%S')}")
 
     # ── Step 1: Initialise Database Bridge ─────────────────────────────────────
-    print("\n[main] Step 1/4 — Initialising Database Bridge…")
+    log.info("Step 1/4 — Initialising Database Bridge…")
     try:
         bridge = DatabaseBridge("config.yaml")
         manifest.set_bridge(bridge)
         manifest.init_db()
-        print(f"[main] Database Bridge and Manifest ready.")
+        log.info(f"Database Bridge and Manifest ready.")
     except Exception as e:
-        print(f"[main] FATAL: Could not initialise database bridge: {e}")
-        traceback.print_exc()
+        log.error(f"FATAL: Could not initialise database bridge: {e}")
         return 1
 
-    # ── Step 2: scan ──────────────────────────────────────────────────────────
-    print("\n[main] Step 2/4 — Scanning watched folders…")
-    try:
-        queued_count = scanner.scan()
-    except Exception as e:
-        print(f"[main] FATAL: Scanner crashed: {e}")
-        traceback.print_exc()
-        return 2
+    scan_complete_event = threading.Event()
+    queued_count_container = [0]  # Use a list to store the result from the thread
 
-    # ── Step 3: upload ────────────────────────────────────────────────────────
-    print("\n[main] Step 3/4 — Uploading to Telegram…")
+    def scanner_worker():
+        log.info("Step 2/4 — Scanning watched folders (Background Thread)…")
+        try:
+            queued_count_container[0] = scanner.scan()
+        except Exception as e:
+            log.error(f"FATAL: Scanner crashed: {e}")
+        finally:
+            scan_complete_event.set()
+
+    # ── Step 2 & 3: Scan and Upload concurrently ──────────────────────────────
+    log.info("Step 2 & 3 — Starting concurrent Scan and Upload…")
+    
+    scanner_thread = threading.Thread(target=scanner_worker, daemon=True)
+    scanner_thread.start()
+
     upload_summary = {"total": 0, "success": 0, "failed": 0, "failed_paths": []}
     try:
-        upload_summary = uploader.upload_all()
+        # Run the continuous uploader in the main thread's asyncio loop
+        upload_summary = asyncio.run(uploader.upload_continuous(scan_complete_event))
     except Exception as e:
-        print(f"[main] FATAL: Uploader crashed: {e}")
-        traceback.print_exc()
+        log.error(f"FATAL: Uploader crashed: {e}")
         return 2
 
+    # Wait for scanner thread to definitely finish
+    scanner_thread.join()
+    queued_count = queued_count_container[0]
+
     # ── Step 4: Syncing ───────────────────────────────────────────────────────
-    # The bridge handles initial sync on creation. 
-    # Real-time writes are handled by manifest.upsert calling bridge.execute_on_all.
-    print("\n[main] Step 4/4 — Real-time sync active (writes propagate to all providers).")
+    log.info("Step 4/4 — Pipeline complete.")
 
     # ── Final summary ─────────────────────────────────────────────────────────
     elapsed = time.monotonic() - wall_start
     _print_banner("Run complete")
 
-    print(f"  Duration  : {_fmt_duration(elapsed)}")
-    print(f"  Device    : {CFG['device_id']}")
-    print()
-    print(f"  Newly Queued   : {queued_count}")
-    print(f"  Files uploaded : {upload_summary['success']}")
-    print(f"  Failed ✗       : {upload_summary['failed']}")
+    log.info(f"  Duration  : {_fmt_duration(elapsed)}")
+    log.info(f"  Device    : {CFG['device_id']}")
+    log.info("")
+    log.info(f"  Newly Queued   : {queued_count}")
+    log.info(f"  Files uploaded : {upload_summary['success']}")
+    log.info(f"  Failed ✗       : {upload_summary['failed']}")
 
     if upload_summary["failed_paths"]:
-        print("\n  Failed files (will retry next run):")
+        log.info("  Failed files (will retry next run):")
         for path in upload_summary["failed_paths"]:
-            print(f"    • {path}")
+            log.info(f"    • {path}")
 
-    print()
+    log.info("")
     return 0
 
 

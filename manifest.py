@@ -4,12 +4,15 @@ Tracks all uploaded files. All other modules use this as the single
 interface to the local DB — no raw SQL anywhere else.
 """
 
+from logger import logger
 import hashlib
 import time
 from typing import Optional, Any
 
 from sqlalchemy import text
 from db_bridge import DatabaseBridge
+
+log = logger.getLogger("manifest")
 
 # Global bridge instance, set by main.py
 _BRIDGE: Optional[DatabaseBridge] = None
@@ -262,13 +265,13 @@ def append_duplicate_path(sha256: str, new_path: str) -> bool:
         return False
 
     old_paths = existing["file_path"]
-    
+
     # Avoid duplicates within the same cell
     if new_path in [p.strip() for p in old_paths.split(",")]:
         return True
 
     updated_paths = f"{old_paths}, {new_path}"
-    
+
     # Use bridge.update_row to ensure updated_at is handled
     _BRIDGE.update_row("manifest", {"file_path": updated_paths}, {"sha256": sha256})
     return True
@@ -345,5 +348,6 @@ def compute_sha256(file_path: str) -> Optional[str]:
                 h.update(chunk)
         return h.hexdigest()
     except (OSError, PermissionError) as e:
-        print(f"[manifest] WARNING: Could not hash {file_path}: {e}")
+        log.warning(f"Could not hash {file_path}: {e}")
         return None
+

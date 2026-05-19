@@ -6,6 +6,9 @@
 # Telegram client
 telethon>=1.36.0
 
+# Requests for Grafana Loki
+requests>=2.32.0
+
 # Encryption
 cryptography>=42.0.0
 

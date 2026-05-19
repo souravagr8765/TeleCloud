@@ -12,6 +12,7 @@ Nothing is written to the manifest here — that's the uploader's job after
 a successful Telegram send.
 """
 
+from logger import logger
 import os
 import time
 from dataclasses import dataclass
@@ -20,6 +21,7 @@ from typing import Generator
 import manifest
 from config import CFG
 
+log = logger.getLogger("scanner")
 
 # ── Data contract ─────────────────────────────────────────────────────────────
 
@@ -54,7 +56,7 @@ def _iter_files(folder: str) -> Generator[str, None, None]:
                     continue                     # skip symlinks
                 yield full
     except (PermissionError, OSError) as e:
-        print(f"[scanner] WARNING: Cannot walk {folder}: {e}")
+        log.warning(f"Cannot walk {folder}: {e}")
 
 
 def _stat(file_path: str) -> os.stat_result | None:
@@ -62,7 +64,7 @@ def _stat(file_path: str) -> os.stat_result | None:
     try:
         return os.stat(file_path)
     except (PermissionError, OSError) as e:
-        print(f"[scanner] WARNING: Cannot stat {file_path}: {e}")
+        log.warning(f"Cannot stat {file_path}: {e}")
         return None
 
 
@@ -126,10 +128,10 @@ def scan() -> int:
 
     for folder in CFG["watched_folders"]:
         if not os.path.exists(folder):
-            print(f"[scanner] WARNING: Skipping non-existent folder: {folder}")
+            log.warning(f"Skipping non-existent folder: {folder}")
             continue
 
-        print(f"[scanner] Scanning: {folder}")
+        log.info(f"Scanning: {folder}")
 
         for file_path in _iter_files(folder):
             st = _stat(file_path)
@@ -141,13 +143,13 @@ def scan() -> int:
 
             if not should_upload:
                 if sha256 is not None:
-                    print(f"[scanner] Skipping duplicate: {file_path}")
+                    log.info(f"Skipping duplicate: {file_path}")
                     skipped_hash += 1   # hash was computed → duplicate
                 else:
                     skipped_stat += 1   # stat match → unchanged
                 continue
 
-            print(f"[scanner] Queuing: {file_path}")
+            log.info(f"Queuing: {file_path}")
             manifest.enqueue_file(
                 file_path = file_path,
                 device_id = device_id,
@@ -159,8 +161,8 @@ def scan() -> int:
 
     elapsed = time.monotonic() - t0
 
-    print(
-        f"[scanner] Done in {elapsed:.1f}s — "
+    log.info(
+        f"Done in {elapsed:.1f}s — "
         f"queued={queued}, "
         f"skipped_unchanged={skipped_stat}, "
         f"skipped_duplicate={skipped_hash}, "

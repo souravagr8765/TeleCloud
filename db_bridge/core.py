@@ -1,3 +1,4 @@
+from logger import logger
 import time
 import os
 from sqlalchemy import create_engine, text, MetaData, Table, insert, update
@@ -5,6 +6,8 @@ from .config_loader import ConfigLoader
 from .alerting import Alerter
 from .sync import SyncManager
 import logging
+
+log = logger.getLogger("db_bridge")
 
 class DatabaseBridge:
     def __init__(self, config_path):
@@ -43,13 +46,13 @@ class DatabaseBridge:
                 self.active_online_providers.append(name)
             except Exception as e:
                 self.alerter.send_alert(name, str(e))
-                print(f"Warning: Provider '{name}' unreachable. Skipping.")
+                log.warning(f"Provider '{name}' unreachable. Skipping.")
 
     def _sync_databases(self):
-        print("Starting database synchronization (Timestamp-based)...")
+        log.info("Starting database synchronization (Timestamp-based)...")
         sync_manager = SyncManager(self)
         sync_manager.sync_all_tables()
-        print("Synchronization complete.")
+        log.info("Synchronization complete.")
 
     def get_engine(self, name='local'):
         return self.engines.get(name)
@@ -68,7 +71,7 @@ class DatabaseBridge:
                 with engine.begin() as conn:
                     results[name] = conn.execute(insert(table).values(**data_dict))
             except Exception as e:
-                print(f"Error inserting into {name}: {e}")
+                log.error(f"Error inserting into {name}: {e}")
         return results
 
     def update_row(self, table_name, data_dict, conditions):
@@ -87,7 +90,7 @@ class DatabaseBridge:
                 with engine.begin() as conn:
                     results[name] = conn.execute(stmt.values(**data_dict))
             except Exception as e:
-                print(f"Error updating {name}: {e}")
+                log.error(f"Error updating {name}: {e}")
         return results
 
     def execute_on_all(self, query, params=None):
@@ -104,7 +107,7 @@ class DatabaseBridge:
                 with self.engines[name].begin() as conn:
                     results[name] = conn.execute(text(query), params or {})
             except Exception as e:
-                print(f"Error writing to {name}: {e}")
+                log.error(f"Error writing to {name}: {e}")
         
         return results
 

@@ -13,10 +13,12 @@ Retries (CFG["retry_attempts"]) are applied per file with exponential
 back-off so a flaky connection doesn't abort the entire run.
 """
 
+from logger import logger
 import os
 import time
 import asyncio
 import tempfile
+import threading
 from pathlib import Path
 
 from cryptography.fernet import Fernet
@@ -28,6 +30,7 @@ import manifest
 from config import CFG
 from scanner import FileRecord
 
+log = logger.getLogger("uploader")
 
 # ── Encryption ────────────────────────────────────────────────────────────────
 
@@ -168,23 +171,23 @@ async def _upload_with_retry(
             # ── Step 4: remove from queue ────────────────────────────────
             manifest.remove_from_queue(record.file_path, record.device_id)
 
-            print(f"[uploader] ✓ {record.file_path}  (msg_id={msg_id})")
+            log.info(f"✓ {record.file_path}  (msg_id={msg_id})")
             return True
 
         except FloodWaitError as e:
             # Telegram rate-limit: sleep the required time then retry
             # without counting this as a failed attempt.
-            print(f"[uploader] FloodWait {e.seconds}s — sleeping…")
+            log.warning(f"FloodWait {e.seconds}s — sleeping…")
             await asyncio.sleep(e.seconds + 1)
 
         except (OSError, PermissionError) as e:
             # Source file gone or unreadable — no point retrying.
-            print(f"[uploader] ✗ Cannot read {record.file_path}: {e}")
+            log.error(f"✗ Cannot read {record.file_path}: {e}")
             return False
 
         except Exception as e:
-            print(
-                f"[uploader] ✗ Attempt {attempt}/{attempts} failed for "
+            log.error(
+                f"✗ Attempt {attempt}/{attempts} failed for "
                 f"{record.file_path}: {type(e).__name__}: {e}"
             )
             if attempt < attempts:
@@ -199,11 +202,69 @@ async def _upload_with_retry(
                 except OSError:
                     pass
 
-    print(f"[uploader] ✗ Giving up on {record.file_path} after {attempts} attempts.")
+    log.error(f"✗ Giving up on {record.file_path} after {attempts} attempts.")
     return False
 
 
 # ── Public API ────────────────────────────────────────────────────────────────
+
+async def upload_continuous(scan_complete_event: threading.Event) -> dict:
+    """
+    Upload files as they appear in the queue. 
+    Stops when scan_complete_event is set AND the queue is empty.
+    """
+    fernet = _load_fernet()
+    success_count = 0
+    failed_paths: list[str] = []
+    total_processed = 0
+
+    async with TelegramClient(
+        CFG["tg_session_name"],
+        CFG["tg_api_id"],
+        CFG["tg_api_hash"],
+    ) as client:
+        log.info("Starting continuous upload loop…")
+        
+        while True:
+            queue = manifest.get_queue()
+            
+            if not queue:
+                if scan_complete_event.is_set():
+                    # Scanner is done and queue is empty -> we are done
+                    break
+                # Wait for more files to be queued
+                await asyncio.sleep(2)
+                continue
+
+            # Convert dicts from DB back to FileRecord objects
+            records = [
+                FileRecord(**{k: v for k, v in r.items() if k in FileRecord.__dataclass_fields__}) 
+                for r in queue
+            ]
+            
+            for record in records:
+                total_processed += 1
+                ok = await _upload_with_retry(client, fernet, record)
+                if ok:
+                    success_count += 1
+                else:
+                    failed_paths.append(record.file_path)
+            
+            # Short sleep to prevent tight loop if database is busy
+            await asyncio.sleep(0.5)
+
+    log.info(
+        f"Continuous upload finished — "
+        f"success={success_count}, failed={len(failed_paths)}, total={total_processed}"
+    )
+
+    return {
+        "total":        total_processed,
+        "success":      success_count,
+        "failed":       len(failed_paths),
+        "failed_paths": failed_paths,
+    }
+
 
 async def upload_all_async() -> dict:
     """
@@ -220,11 +281,14 @@ async def upload_all_async() -> dict:
     """
     queue = manifest.get_queue()
     if not queue:
-        print("[uploader] Nothing to upload.")
+        log.info("Nothing to upload.")
         return {"total": 0, "success": 0, "failed": 0, "failed_paths": []}
 
     # Convert dicts from DB back to FileRecord objects
-    records = [FileRecord(**{k: v for k, v in r.items() if k != "queued_at"}) for r in queue]
+    records = [
+        FileRecord(**{k: v for k, v in r.items() if k in FileRecord.__dataclass_fields__}) 
+        for r in queue
+    ]
 
     fernet = _load_fernet()
 
@@ -237,7 +301,7 @@ async def upload_all_async() -> dict:
         CFG["tg_api_hash"],
     ) as client:
         total = len(records)
-        print(f"[uploader] Starting upload of {total} file(s)…")
+        log.info(f"Starting upload of {total} file(s)…")
 
         with tqdm(
             total=total,
@@ -258,8 +322,8 @@ async def upload_all_async() -> dict:
                 batch_bar.update(1)
 
     failed_count = len(failed_paths)
-    print(
-        f"[uploader] Finished — "
+    log.info(
+        f"Finished — "
         f"success={success_count}, failed={failed_count}, total={total}"
     )
 

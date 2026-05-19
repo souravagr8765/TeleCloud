@@ -11,7 +11,7 @@ from datetime import datetime
 from collections import defaultdict
 
 # --- Configuration Loading ---
-CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.yaml")
+CONFIG_PATH = os.path.join(os.getcwd(), "config.yaml")
 
 def load_config():
     if not os.path.exists(CONFIG_PATH):
@@ -153,8 +153,11 @@ class LokiLogger:
         self.logger = logging.getLogger(name)
         # Avoid double logging if name is sub-module of loki_internal (unlikely here but good practice)
         self.logger.propagate = False
-        # Attach the same handlers as the internal logger
+        # Attach handlers
         for handler in _internal_logger.handlers:
+            # Only add StreamHandler (console) if the module is "uploader"
+            if isinstance(handler, logging.StreamHandler) and name != "uploader":
+                continue
             self.logger.addHandler(handler)
         self.logger.setLevel(_internal_logger.level)
 

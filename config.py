@@ -8,6 +8,10 @@ import sys
 import yaml
 
 
+from logger import logger
+
+log = logger.getLogger("config")
+
 CONFIG_PATH = os.path.join(os.path.dirname(__file__), "config.yaml")
 
 # Placeholder sentinel — fields that must be replaced by the user
@@ -22,20 +26,20 @@ _PLACEHOLDERS = {
 
 def _load_yaml(path: str) -> dict:
     if not os.path.exists(path):
-        print(f"[config] ERROR: config.yaml not found at: {path}")
+        log.error(f"config.yaml not found at: {path}")
         sys.exit(1)
     with open(path, "r") as f:
         try:
             return yaml.safe_load(f)
         except yaml.YAMLError as e:
-            print(f"[config] ERROR: Failed to parse config.yaml: {e}")
+            log.error(f"Failed to parse config.yaml: {e}")
             sys.exit(1)
 
 
 def _require(value: str, field_name: str) -> str:
     """Ensures a required field is present and not a placeholder."""
     if not value or str(value).strip() in _PLACEHOLDERS:
-        print(f"[config] ERROR: '{field_name}' is not set in config.yaml.")
+        log.error(f"'{field_name}' is not set in config.yaml.")
         sys.exit(1)
     return str(value).strip()
 
@@ -80,17 +84,6 @@ def _load() -> dict:
         # Encryption
         "keyfile": raw.get("encryption", {}).get("keyfile", "./keyfile"),
 
-# _______________________________________________________
-# __________________GROUNDED_____________________________
-# _______________________________________________________
-        # Database
-        # local_path is always required — it's the source of truth.
-        # neon_url and nhost_url are optional — None means that remote is disabled.
-        # "db_local_path": raw.get("database", {}).get("local_path", "./data/manifest.db"),
-        # "db_neon_url":  _optional(raw.get("database", {}).get("neon_url")),
-        # "db_nhost_url": _optional(raw.get("database", {}).get("nhost_url")),
-# _______________________________________________________
-
         # Options
         "retry_attempts": int(raw.get("options", {}).get("retry_attempts", 3)),
         "temp_dir": raw.get("options", {}).get("temp_dir", "/tmp"),
@@ -98,42 +91,23 @@ def _load() -> dict:
 
     # Validate watched_folders
     if not cfg["watched_folders"]:
-        print("[config] ERROR: No watched_folders defined in config.yaml.")
+        log.error("No watched_folders defined in config.yaml.")
         sys.exit(1)
 
     # Warn about folders that don't exist on this device (non-fatal)
     for folder in cfg["watched_folders"]:
         if not os.path.exists(folder):
-            print(f"[config] WARNING: Watched folder does not exist and will be skipped: {folder}")
+            log.warning(f"Watched folder does not exist and will be skipped: {folder}")
 
     # Validate keyfile exists
     if not os.path.exists(cfg["keyfile"]):
-        print(f"[config] ERROR: Keyfile not found at: {cfg['keyfile']}")
-        print("  Generate one with:")
-        print("  python3 -c \"from cryptography.fernet import Fernet; open('keyfile','wb').write(Fernet.generate_key())\"")
+        log.error(f"Keyfile not found at: {cfg['keyfile']}")
+        log.info("  Generate one with:")
+        log.info("  python3 -c \"from cryptography.fernet import Fernet; open('keyfile','wb').write(Fernet.generate_key())\"")
         sys.exit(1)
-
-# _______________________________________________________
-# __________________GROUNDED_____________________________
-# _______________________________________________________
-
-    # Warn if both remote DBs are disabled — local-only mode
-    # if not cfg["db_neon_url"] and not cfg["db_nhost_url"]:
-    #     print("[config] WARNING: No remote databases configured — running in local-only mode.")
-    #     print("         Manifest will not be synced across devices.")
-    # elif not cfg["db_neon_url"]:
-    #     print("[config] INFO: Neon DB not configured — syncing with Nhost only.")
-    # elif not cfg["db_nhost_url"]:
-    #     print("[config] INFO: Nhost DB not configured — syncing with Neon only.")
-
-# _______________________________________________________
-
 
     # Ensure temp_dir exists
     os.makedirs(cfg["temp_dir"], exist_ok=True)
-
-    # Ensure data dir exists
-    # os.makedirs(os.path.dirname(os.path.abspath(cfg["db_local_path"])), exist_ok=True)
 
     return cfg
 
