@@ -29,3 +29,6 @@ class ConfigLoader:
 
     def get_smtp_config(self):
         return self.config.get('smtp', {})
+
+    def get_excluded_tables(self):
+        return self.config.get('sync', {}).get('exclude_tables', [])

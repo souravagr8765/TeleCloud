@@ -111,6 +111,14 @@ class DatabaseBridge:
         
         return results
 
+    def execute_local(self, query, params=None):
+        """Execute a raw SQL write operation only on the local database."""
+        try:
+            with self.engines['local'].begin() as conn:
+                return conn.execute(text(query), params or {})
+        except Exception as e:
+            raise RuntimeError(f"Local write failed: {e}")
+
     def query_local(self, query, params=None):
         """Standard read operation from local cache."""
         with self.engines['local'].connect() as conn:

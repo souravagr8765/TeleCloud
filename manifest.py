@@ -72,7 +72,8 @@ def init_db() -> None:
 
     # Initializing schema on all active databases
     _BRIDGE.execute_on_all(_CREATE_TABLE)
-    _BRIDGE.execute_on_all(_CREATE_QUEUE_TABLE)
+    # Queue table is local-only
+    _BRIDGE.execute_local(_CREATE_QUEUE_TABLE)
     _BRIDGE.execute_on_all(_CREATE_INDEX_SHA)
     _BRIDGE.execute_on_all(_CREATE_INDEX_PATH)
 
@@ -198,28 +199,32 @@ def enqueue_file(
     mtime: float,
     sha256: str,
 ) -> None:
-    """Add a file to the upload queue using the bridge's insert/update logic."""
+    """Add a file to the upload queue (local-only)."""
     if not _BRIDGE:
         return
 
-    data = {
+    query = """
+    INSERT INTO upload_queue
+        (file_path, device_id, size, mtime, sha256, queued_at)
+    VALUES (:file_path, :device_id, :size, :mtime, :sha256, :queued_at)
+    ON CONFLICT(file_path, device_id) DO UPDATE SET
+        size      = EXCLUDED.size,
+        mtime     = EXCLUDED.mtime,
+        sha256    = EXCLUDED.sha256,
+        queued_at = EXCLUDED.queued_at
+    """
+    _BRIDGE.execute_local(query, {
         "file_path": file_path,
         "device_id": device_id,
         "size": size,
         "mtime": mtime,
         "sha256": sha256,
         "queued_at": time.time()
-    }
-
-    # Check if already in queue to decide between insert and update
-    if get_queued_by_path(file_path, device_id):
-        _BRIDGE.update_row("upload_queue", data, {"file_path": file_path, "device_id": device_id})
-    else:
-        _BRIDGE.insert_row("upload_queue", data)
+    })
 
 
 def get_queue() -> list[dict]:
-    """Fetch all files currently in the upload queue."""
+    """Fetch all files currently in the upload queue (local-only)."""
     if not _BRIDGE:
         return []
 
@@ -243,12 +248,12 @@ def get_queued_by_path(file_path: str, device_id: str) -> Optional[dict]:
 
 
 def remove_from_queue(file_path: str, device_id: str) -> None:
-    """Remove a file from the upload queue after successful upload."""
+    """Remove a file from the upload queue after successful upload (local-only)."""
     if not _BRIDGE:
         return
 
     query = "DELETE FROM upload_queue WHERE file_path = :file_path AND device_id = :device_id"
-    _BRIDGE.execute_on_all(query, {"file_path": file_path, "device_id": device_id})
+    _BRIDGE.execute_local(query, {"file_path": file_path, "device_id": device_id})
 
 
 def append_duplicate_path(sha256: str, new_path: str) -> bool:

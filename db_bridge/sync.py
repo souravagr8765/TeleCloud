@@ -35,12 +35,15 @@ class SyncManager:
         self._set_last_run_time(current_run_time)
 
     def _discover_tables(self):
-        """Get a union of all table names across all databases."""
+        """Get a union of all table names across all databases, excluding configured exceptions."""
         tables = set()
+        excluded = self.bridge.config_loader.get_excluded_tables()
         for name, engine in self.engines.items():
             try:
                 inspector = inspect(engine)
-                tables.update(inspector.get_table_names())
+                for table_name in inspector.get_table_names():
+                    if table_name not in excluded:
+                        tables.add(table_name)
             except Exception as e:
                 print(f"Could not inspect engine '{name}': {e}")
         return tables
