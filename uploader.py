@@ -165,6 +165,9 @@ async def _upload_with_retry(
                 telegram_msg_id = msg_id,
             )
 
+            # ── Step 4: remove from queue ────────────────────────────────
+            manifest.remove_from_queue(record.file_path, record.device_id)
+
             print(f"[uploader] ✓ {record.file_path}  (msg_id={msg_id})")
             return True
 
@@ -202,10 +205,10 @@ async def _upload_with_retry(
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
-async def upload_all_async(records: list[FileRecord]) -> dict:
+async def upload_all_async() -> dict:
     """
-    Upload every FileRecord in *records* sequentially using a single
-    Telethon client session.
+    Upload every file in the database upload_queue sequentially 
+    using a single Telethon client session.
 
     Returns a summary dict:
         {
@@ -215,9 +218,13 @@ async def upload_all_async(records: list[FileRecord]) -> dict:
             "failed_paths": [str, ...]   # paths that didn't make it
         }
     """
-    if not records:
+    queue = manifest.get_queue()
+    if not queue:
         print("[uploader] Nothing to upload.")
         return {"total": 0, "success": 0, "failed": 0, "failed_paths": []}
+
+    # Convert dicts from DB back to FileRecord objects
+    records = [FileRecord(**{k: v for k, v in r.items() if k != "queued_at"}) for r in queue]
 
     fernet = _load_fernet()
 
@@ -264,9 +271,9 @@ async def upload_all_async(records: list[FileRecord]) -> dict:
     }
 
 
-def upload_all(records: list[FileRecord]) -> dict:
+def upload_all() -> dict:
     """
     Synchronous wrapper around upload_all_async.
     main.py calls this — no need to manage an event loop there.
     """
-    return asyncio.run(upload_all_async(records))
+    return asyncio.run(upload_all_async())

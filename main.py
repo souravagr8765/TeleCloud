@@ -1,3 +1,4 @@
+#!/home/sourav/Desktop/HDD/Projects/TeleCloud/.venv/bin/python3
 """
 main.py — Orchestrates the full backup pipeline.
 
@@ -109,30 +110,21 @@ def run() -> int:
     # ── Step 2: scan ──────────────────────────────────────────────────────────
     print("\n[main] Step 2/4 — Scanning watched folders…")
     try:
-        records = scanner.scan()
+        queued_count = scanner.scan()
     except Exception as e:
         print(f"[main] FATAL: Scanner crashed: {e}")
         traceback.print_exc()
         return 2
 
-    if not records:
-        print("[main] Nothing to upload — all files are up to date.")
-    else:
-        print(f"[main] {len(records)} file(s) queued for upload.")
-
     # ── Step 3: upload ────────────────────────────────────────────────────────
+    print("\n[main] Step 3/4 — Uploading to Telegram…")
     upload_summary = {"total": 0, "success": 0, "failed": 0, "failed_paths": []}
-
-    if records:
-        print("\n[main] Step 3/4 — Uploading to Telegram…")
-        try:
-            upload_summary = uploader.upload_all(records)
-        except Exception as e:
-            print(f"[main] FATAL: Uploader crashed: {e}")
-            traceback.print_exc()
-            return 2
-    else:
-        print("\n[main] Step 3/4 — Upload skipped (nothing to do).")
+    try:
+        upload_summary = uploader.upload_all()
+    except Exception as e:
+        print(f"[main] FATAL: Uploader crashed: {e}")
+        traceback.print_exc()
+        return 2
 
     # ── Step 4: Syncing ───────────────────────────────────────────────────────
     # The bridge handles initial sync on creation. 
@@ -146,9 +138,9 @@ def run() -> int:
     print(f"  Duration  : {_fmt_duration(elapsed)}")
     print(f"  Device    : {CFG['device_id']}")
     print()
-    print(f"  Files scanned  : {upload_summary['total']}")
-    print(f"  Uploaded ✓     : {upload_summary['success']}")
-    print(f"  Failed    ✗     : {upload_summary['failed']}")
+    print(f"  Newly Queued   : {queued_count}")
+    print(f"  Files uploaded : {upload_summary['success']}")
+    print(f"  Failed ✗       : {upload_summary['failed']}")
 
     if upload_summary["failed_paths"]:
         print("\n  Failed files (will retry next run):")

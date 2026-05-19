@@ -1,4 +1,7 @@
-from sqlalchemy import inspect, text, MetaData, Table, select, insert
+import time
+import json
+import os
+from sqlalchemy import inspect, text, MetaData, Table, select, insert, update, bindparam
 from sqlalchemy.exc import SQLAlchemyError
 
 class SyncManager:
@@ -6,18 +9,30 @@ class SyncManager:
         self.bridge = bridge
         self.engines = bridge.engines
         self.active_online = bridge.active_online_providers
+        self.state_file = "bridge_state.json"
 
     def sync_all_tables(self):
-        """Discover tables and synchronize them."""
+        """Discover tables and synchronize them using timestamp-based logic."""
         all_tables = self._discover_tables()
-        print(f"Discovered tables: {list(all_tables)}")
+        print(f"Discovered tables for sync: {list(all_tables)}")
+        
+        last_run = self._get_last_run_time()
+        
+        # FIX: If local database was missing/recreated, force a full sync
+        if not self.bridge.local_db_existed:
+            print("Local database was missing. Forcing full sync to recover all data.")
+            last_run = None
+            
+        current_run_time = time.time()
 
         for table_name in all_tables:
-            print(f"Syncing table: {table_name}")
+            print(f"Processing table: {table_name}")
             try:
-                self._sync_table(table_name)
+                self._sync_table(table_name, last_run)
             except Exception as e:
                 print(f"Failed to sync table '{table_name}': {e}")
+
+        self._set_last_run_time(current_run_time)
 
     def _discover_tables(self):
         """Get a union of all table names across all databases."""
@@ -30,101 +45,136 @@ class SyncManager:
                 print(f"Could not inspect engine '{name}': {e}")
         return tables
 
-    def _get_row_count(self, engine, table_name):
+    def _get_last_run_time(self):
+        if not os.path.exists(self.state_file):
+            return None
         try:
-            with engine.connect() as conn:
-                result = conn.execute(text(f"SELECT COUNT(*) FROM {table_name}"))
-                return result.scalar()
+            with open(self.state_file, 'r') as f:
+                data = json.load(f)
+                return data.get('last_run')
         except Exception:
-            return 0
+            return None
 
-    def _sync_table(self, table_name):
-        # 1. Get row counts from all active databases
-        counts = {}
-        all_active_names = ['local'] + self.active_online
-        for name in all_active_names:
-            counts[name] = self._get_row_count(self.engines[name], table_name)
+    def _set_last_run_time(self, timestamp):
+        try:
+            with open(self.state_file, 'w') as f:
+                json.dump({'last_run': timestamp}, f)
+        except Exception as e:
+            print(f"Failed to save sync state: {e}")
 
-        if not counts:
-            return
-
-        # 2. Determine Source of Truth (Master) - One with most rows
-        master_name = max(counts, key=counts.get)
-        max_rows = counts[master_name]
-        
-        if max_rows == 0:
-            return
-
-        print(f"Table '{table_name}': Master is '{master_name}' with {max_rows} rows.")
-
-        # 3. Sync all others to match master
-        for target_name in all_active_names:
-            if target_name == master_name:
-                continue
-            
-            target_rows = counts[target_name]
-            if target_rows < max_rows:
-                self._reconcile_append_only(table_name, master_name, target_name, target_rows, max_rows)
-            elif target_rows > max_rows:
-                # This case shouldn't happen based on 'max' logic, but safety check
-                pass
-
-    def _reconcile_append_only(self, table_name, master_name, target_name, target_rows, master_rows):
-        """Implements the logic: check target's last row, if same, fetch the rest."""
-        master_engine = self.engines[master_name]
-        target_engine = self.engines[target_name]
-
-        # Use SQLAlchemy Reflection to handle columns dynamically
-        metadata = MetaData()
-        master_table = Table(table_name, metadata, autoload_with=master_engine)
-        
-        # Ensure table exists in target
-        inspector = inspect(target_engine)
-        if table_name not in inspector.get_table_names():
-            print(f"Table '{table_name}' not found in '{target_name}'. Creating from scratch...")
+    def _ensure_updated_at_column(self, engine, table_name, engine_name):
+        inspector = inspect(engine)
+        columns = [col['name'] for col in inspector.get_columns(table_name)]
+        if 'updated_at' not in columns:
+            print(f"Adding 'updated_at' column to '{table_name}' in '{engine_name}'...")
             try:
-                master_table.create(target_engine)
-                target_rows = 0 # Reset target rows as table was just created
+                with engine.begin() as conn:
+                    conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN updated_at REAL DEFAULT 0.0"))
             except Exception as e:
-                print(f"Failed to create table '{table_name}' in '{target_name}': {e}")
-                return
+                print(f"Failed to add updated_at to '{table_name}' in '{engine_name}': {e}")
 
-        order_col = [c.name for c in master_table.primary_key.columns]
-        order_col = order_col[0] if order_col else master_table.columns.keys()[0]
+    def _sync_table(self, table_name, last_run):
+        all_active_names = ['local'] + self.active_online
+        
+        # 1. Ensure schemas
+        for name in all_active_names:
+            engine = self.engines[name]
+            inspector = inspect(engine)
+            if table_name not in inspector.get_table_names():
+                master_engine = None
+                for candidate_name in all_active_names:
+                    cand_inspector = inspect(self.engines[candidate_name])
+                    if table_name in cand_inspector.get_table_names():
+                        master_engine = self.engines[candidate_name]
+                        break
+                
+                if master_engine:
+                    print(f"Table '{table_name}' missing in '{name}'. Replicating...")
+                    metadata = MetaData()
+                    master_table = Table(table_name, metadata, autoload_with=master_engine)
+                    try:
+                        master_table.create(engine)
+                    except Exception as e:
+                        print(f"Failed to create table '{table_name}' in '{name}': {e}")
+                        continue
+            
+            self._ensure_updated_at_column(engine, table_name, name)
 
-        if target_rows > 0:
-            # ... rest of the logic ...
-            # Check the last row of target
-            # For simplicity, we assume ordering by PK or first col
-            with master_engine.connect() as m_conn:
-                m_last = m_conn.execute(
-                    select(master_table).order_by(text(order_col)).offset(target_rows - 1).limit(1)
-                ).fetchone()
+        # 2. Gather modified rows
+        all_rows = []
+        for name in all_active_names:
+            engine = self.engines[name]
+            inspector = inspect(engine)
+            if table_name not in inspector.get_table_names():
+                continue
 
-            with target_engine.connect() as t_conn:
-                t_last = t_conn.execute(
-                    select(master_table).order_by(text(order_col)).offset(target_rows - 1).limit(1)
-                ).fetchone()
+            metadata = MetaData()
+            table = Table(table_name, metadata, autoload_with=engine)
+            with engine.connect() as conn:
+                if last_run is None:
+                    # Full sync: get everything
+                    rows = conn.execute(select(table)).fetchall()
+                else:
+                    # Delta sync: get only rows modified since last run
+                    rows = conn.execute(select(table).where(table.c.updated_at > last_run)).fetchall()
+                for row in rows:
+                    all_rows.append((name, dict(row._mapping)))
 
-            if m_last != t_last:
-                print(f"Conflict detected in '{table_name}' at row {target_rows}. "
-                      f"Source of truth '{master_name}' differs from '{target_name}'.")
-                # User didn't specify conflict resolution beyond row count.
-                # A safer approach would be a full sync, but I'll follow the 'fetch rest' prompt.
-                # If they differ, maybe we should overwrite? 
-                # For now, let's just proceed with fetching missing rows as requested.
+        if not all_rows:
+            return
+            
+        # 3. Merge rows
+        local_metadata = MetaData()
+        ref_table = Table(table_name, local_metadata, autoload_with=self.engines['local'])
+        pk_cols = [c.name for c in ref_table.primary_key.columns]
+        if not pk_cols:
+            print(f"Skipping merge for '{table_name}' - No primary key.")
+            return
+        pk_col = pk_cols[0]
+        merged_data = {}
+        for source_db, row_dict in all_rows:
+            pk_val = row_dict[pk_col]
+            if pk_val not in merged_data:
+                merged_data[pk_val] = row_dict
+            else:
+                existing_ts = merged_data[pk_val].get('updated_at') or 0.0
+                new_ts = row_dict.get('updated_at') or 0.0
+                if float(new_ts) > float(existing_ts):
+                    merged_data[pk_val] = row_dict
 
-        # Fetch missing rows: from target_rows to master_rows
-        # offset is 0-indexed. If target has 15, we need from index 15 (which is the 16th row).
-        with master_engine.connect() as m_conn:
-            missing_rows = m_conn.execute(
-                select(master_table).order_by(text(order_col)).offset(target_rows)
-            ).fetchall()
-
-        if missing_rows:
-            print(f"Syncing {len(missing_rows)} rows for '{table_name}' from '{master_name}' to '{target_name}'.")
-            with target_engine.begin() as t_conn:
-                for row in missing_rows:
-                    # Convert Row to dict for insertion
-                    row_dict = dict(row._mapping)
-                    t_conn.execute(insert(master_table).values(**row_dict))
+        # 4. Upsert (Optimized Batch Operations)
+        if merged_data:
+            print(f"Syncing {len(merged_data)} rows for '{table_name}' across all nodes.")
+            for name in all_active_names:
+                engine = self.engines[name]
+                target_metadata = MetaData()
+                table = Table(table_name, target_metadata, autoload_with=engine)
+                
+                with engine.begin() as conn:
+                    # Fetch all existing PKs and updated_at from target in one query
+                    existing_rows = conn.execute(select(getattr(table.c, pk_col), table.c.updated_at)).fetchall()
+                    existing_map = {row[0]: (row[1] or 0.0) for row in existing_rows}
+                    
+                    to_insert = []
+                    to_update = []
+                    
+                    for pk_val, row_dict in merged_data.items():
+                        if pk_val not in existing_map:
+                            to_insert.append(row_dict)
+                        else:
+                            # Only update if source is actually newer
+                            if float(row_dict.get('updated_at') or 0.0) > float(existing_map[pk_val]):
+                                to_update.append(row_dict)
+                    
+                    if to_insert:
+                        # Batch insert is very fast
+                        print(f"  [{name}] Bulk inserting {len(to_insert)} rows...")
+                        conn.execute(insert(table), to_insert)
+                    
+                    if to_update:
+                        # Batch update is trickier for generic SQLAlchemy Core, so we loop here
+                        # but at least we saved the N roundtrips for SELECT checks.
+                        print(f"  [{name}] Updating {len(to_update)} rows...")
+                        for row in to_update:
+                            stmt = update(table).where(getattr(table.c, pk_col) == row[pk_col]).values(**row)
+                            conn.execute(stmt)

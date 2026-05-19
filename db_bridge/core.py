@@ -1,4 +1,6 @@
-from sqlalchemy import create_engine, text
+import time
+import os
+from sqlalchemy import create_engine, text, MetaData, Table, insert, update
 from .config_loader import ConfigLoader
 from .alerting import Alerter
 from .sync import SyncManager
@@ -10,6 +12,11 @@ class DatabaseBridge:
         self.alerter = Alerter(self.config_loader.get_smtp_config())
         self.engines = {}
         self.active_online_providers = []
+        self.metadata = MetaData()
+        
+        # Check if local DB exists BEFORE initializing connections (which might create it)
+        local_path = self.config_loader.get_local_db_path()
+        self.local_db_existed = os.path.exists(local_path)
         
         self._initialize_connections()
         self._sync_databases()
@@ -23,7 +30,6 @@ class DatabaseBridge:
             with self.engines['local'].connect() as conn:
                 conn.execute(text("SELECT 1"))
         except Exception as e:
-            # Local DB is mandatory based on requirements
             raise RuntimeError(f"Failed to initialize local database: {e}")
 
         # 2. Initialize Online Providers
@@ -31,20 +37,16 @@ class DatabaseBridge:
         for name, info in online_providers.items():
             try:
                 engine = create_engine(info['url'])
-                # Test connection
                 with engine.connect() as conn:
                     conn.execute(text("SELECT 1"))
                 self.engines[name] = engine
                 self.active_online_providers.append(name)
             except Exception as e:
                 self.alerter.send_alert(name, str(e))
-                print(f"Warning: Provider '{name}' is unreachable and will be skipped.")
-
-        if not self.active_online_providers and online_providers:
-            print("All configured online providers are unreachable. Operating in local-only mode.")
+                print(f"Warning: Provider '{name}' unreachable. Skipping.")
 
     def _sync_databases(self):
-        print("Starting database synchronization...")
+        print("Starting database synchronization (Timestamp-based)...")
         sync_manager = SyncManager(self)
         sync_manager.sync_all_tables()
         print("Synchronization complete.")
@@ -52,17 +54,51 @@ class DatabaseBridge:
     def get_engine(self, name='local'):
         return self.engines.get(name)
 
-    def execute_on_all(self, query, params=None):
-        """Execute a write operation on all active databases."""
+    def insert_row(self, table_name, data_dict):
+        """Insert a row with automatic updated_at timestamp across all nodes."""
+        data_dict['updated_at'] = time.time()
         results = {}
-        # Always execute on local first
+        for name, engine in self.engines.items():
+            if name != 'local' and name not in self.active_online_providers:
+                continue
+            try:
+                # Use engine-specific metadata to avoid collisions
+                metadata = MetaData()
+                table = Table(table_name, metadata, autoload_with=engine)
+                with engine.begin() as conn:
+                    results[name] = conn.execute(insert(table).values(**data_dict))
+            except Exception as e:
+                print(f"Error inserting into {name}: {e}")
+        return results
+
+    def update_row(self, table_name, data_dict, conditions):
+        """Update rows with automatic updated_at timestamp across all nodes."""
+        data_dict['updated_at'] = time.time()
+        results = {}
+        for name, engine in self.engines.items():
+            if name != 'local' and name not in self.active_online_providers:
+                continue
+            try:
+                metadata = MetaData()
+                table = Table(table_name, metadata, autoload_with=engine)
+                stmt = update(table)
+                for col, val in conditions.items():
+                    stmt = stmt.where(getattr(table.c, col) == val)
+                with engine.begin() as conn:
+                    results[name] = conn.execute(stmt.values(**data_dict))
+            except Exception as e:
+                print(f"Error updating {name}: {e}")
+        return results
+
+    def execute_on_all(self, query, params=None):
+        """Execute a raw SQL write operation on all active databases."""
+        results = {}
         try:
             with self.engines['local'].begin() as conn:
                 results['local'] = conn.execute(text(query), params or {})
         except Exception as e:
-            raise RuntimeError(f"Critical failure: Local database write failed: {e}")
+            raise RuntimeError(f"Local write failed: {e}")
 
-        # Then on all active online providers
         for name in self.active_online_providers:
             try:
                 with self.engines[name].begin() as conn:

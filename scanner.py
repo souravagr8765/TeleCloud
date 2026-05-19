@@ -83,6 +83,12 @@ def _needs_upload(file_path: str, st: os.stat_result, device_id: str) -> tuple[b
         # Size and mtime both match — file hasn't changed on this device.
         return False, None
 
+    # ── Stage 1.5: queue check (free — prevents re-hashing queued files) ─────
+    q_row = manifest.get_queued_by_path(file_path, device_id)
+    if q_row and q_row["size"] == size and abs(q_row["mtime"] - mtime) < 0.01:
+        # Already in queue with same size and mtime, no need to hash or queue again
+        return False, None
+
     # ── Stage 2: hash check (reads the file — only runs if stat differs) ─────
     sha256 = manifest.compute_sha256(file_path)
     if sha256 is None:
@@ -92,6 +98,8 @@ def _needs_upload(file_path: str, st: os.stat_result, device_id: str) -> tuple[b
     if manifest.get_by_sha256(sha256):
         # Identical content already uploaded by some device — skip.
         # This catches renames, moves, and cross-device duplicates.
+        # We append the new path to the existing manifest record.
+        manifest.append_duplicate_path(sha256, file_path)
         return False, sha256
 
     # ── Stage 3: queue it ─────────────────────────────────────────────────────
@@ -100,19 +108,14 @@ def _needs_upload(file_path: str, st: os.stat_result, device_id: str) -> tuple[b
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
-def scan() -> list[FileRecord]:
+def scan() -> int:
     """
-    Walk every folder in CFG["watched_folders"] and return a list of
-    FileRecord objects for files that need to be uploaded.
+    Walk every folder in CFG["watched_folders"] and enqueue files that
+    need to be uploaded into the manifest's upload_queue.
 
-    Folders that don't exist are skipped with a warning (consistent with
-    the non-fatal behaviour in config.py).
-
-    The returned list is sorted by mtime ascending so older files are
-    uploaded first — useful for ordered recovery if the run is interrupted.
+    Returns the number of files newly queued.
     """
     device_id = CFG["device_id"]
-    to_upload: list[FileRecord] = []
 
     skipped_stat    = 0   # unchanged by stat
     skipped_hash    = 0   # duplicate content
@@ -138,18 +141,20 @@ def scan() -> list[FileRecord]:
 
             if not should_upload:
                 if sha256 is not None:
+                    print(f"[scanner] Skipping duplicate: {file_path}")
                     skipped_hash += 1   # hash was computed → duplicate
                 else:
                     skipped_stat += 1   # stat match → unchanged
                 continue
 
-            to_upload.append(FileRecord(
+            print(f"[scanner] Queuing: {file_path}")
+            manifest.enqueue_file(
                 file_path = file_path,
                 device_id = device_id,
                 size      = st.st_size,
                 mtime     = st.st_mtime,
                 sha256    = sha256,
-            ))
+            )
             queued += 1
 
     elapsed = time.monotonic() - t0
@@ -162,6 +167,4 @@ def scan() -> list[FileRecord]:
         f"skipped_error={skipped_error}"
     )
 
-    # Oldest files first so partial runs make forward progress
-    to_upload.sort(key=lambda r: r.mtime)
-    return to_upload
+    return queued

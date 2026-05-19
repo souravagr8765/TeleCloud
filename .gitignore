@@ -7,3 +7,8 @@ tmp
 manifest.db*
 __pycache__
 legacy
+.vscode
+lifesaver
+*.sql
+*.pyc
+bridge_state.json

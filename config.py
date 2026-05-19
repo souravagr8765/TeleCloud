@@ -80,12 +80,16 @@ def _load() -> dict:
         # Encryption
         "keyfile": raw.get("encryption", {}).get("keyfile", "./keyfile"),
 
+# _______________________________________________________
+# __________________GROUNDED_____________________________
+# _______________________________________________________
         # Database
         # local_path is always required — it's the source of truth.
         # neon_url and nhost_url are optional — None means that remote is disabled.
-        "db_local_path": raw.get("database", {}).get("local_path", "./data/manifest.db"),
-        "db_neon_url":  _optional(raw.get("database", {}).get("neon_url")),
-        "db_nhost_url": _optional(raw.get("database", {}).get("nhost_url")),
+        # "db_local_path": raw.get("database", {}).get("local_path", "./data/manifest.db"),
+        # "db_neon_url":  _optional(raw.get("database", {}).get("neon_url")),
+        # "db_nhost_url": _optional(raw.get("database", {}).get("nhost_url")),
+# _______________________________________________________
 
         # Options
         "retry_attempts": int(raw.get("options", {}).get("retry_attempts", 3)),
@@ -109,20 +113,27 @@ def _load() -> dict:
         print("  python3 -c \"from cryptography.fernet import Fernet; open('keyfile','wb').write(Fernet.generate_key())\"")
         sys.exit(1)
 
+# _______________________________________________________
+# __________________GROUNDED_____________________________
+# _______________________________________________________
+
     # Warn if both remote DBs are disabled — local-only mode
-    if not cfg["db_neon_url"] and not cfg["db_nhost_url"]:
-        print("[config] WARNING: No remote databases configured — running in local-only mode.")
-        print("         Manifest will not be synced across devices.")
-    elif not cfg["db_neon_url"]:
-        print("[config] INFO: Neon DB not configured — syncing with Nhost only.")
-    elif not cfg["db_nhost_url"]:
-        print("[config] INFO: Nhost DB not configured — syncing with Neon only.")
+    # if not cfg["db_neon_url"] and not cfg["db_nhost_url"]:
+    #     print("[config] WARNING: No remote databases configured — running in local-only mode.")
+    #     print("         Manifest will not be synced across devices.")
+    # elif not cfg["db_neon_url"]:
+    #     print("[config] INFO: Neon DB not configured — syncing with Nhost only.")
+    # elif not cfg["db_nhost_url"]:
+    #     print("[config] INFO: Nhost DB not configured — syncing with Neon only.")
+
+# _______________________________________________________
+
 
     # Ensure temp_dir exists
     os.makedirs(cfg["temp_dir"], exist_ok=True)
 
     # Ensure data dir exists
-    os.makedirs(os.path.dirname(os.path.abspath(cfg["db_local_path"])), exist_ok=True)
+    # os.makedirs(os.path.dirname(os.path.abspath(cfg["db_local_path"])), exist_ok=True)
 
     return cfg
 

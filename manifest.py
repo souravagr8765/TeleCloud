@@ -25,6 +25,20 @@ CREATE TABLE IF NOT EXISTS manifest (
     sha256           TEXT    NOT NULL,
     telegram_msg_id  INTEGER NOT NULL,
     uploaded_at      REAL    NOT NULL,
+    updated_at       REAL    DEFAULT 0.0,
+    PRIMARY KEY (file_path, device_id)
+);
+"""
+
+_CREATE_QUEUE_TABLE = """
+CREATE TABLE IF NOT EXISTS upload_queue (
+    file_path        TEXT    NOT NULL,
+    device_id        TEXT    NOT NULL,
+    size             INTEGER NOT NULL,
+    mtime            REAL    NOT NULL,
+    sha256           TEXT    NOT NULL,
+    queued_at        REAL    NOT NULL,
+    updated_at       REAL    DEFAULT 0.0,
     PRIMARY KEY (file_path, device_id)
 );
 """
@@ -55,6 +69,7 @@ def init_db() -> None:
 
     # Initializing schema on all active databases
     _BRIDGE.execute_on_all(_CREATE_TABLE)
+    _BRIDGE.execute_on_all(_CREATE_QUEUE_TABLE)
     _BRIDGE.execute_on_all(_CREATE_INDEX_SHA)
     _BRIDGE.execute_on_all(_CREATE_INDEX_PATH)
 
@@ -74,13 +89,27 @@ def _row_to_dict(row: Any) -> Optional[dict]:
 def get_by_path(file_path: str, device_id: str) -> Optional[dict]:
     """
     Fetch the manifest row for a specific file on a specific device.
+    Supports finding the path within a comma-separated list of paths.
     Returns dict or None if not found.
     Used by scanner to check mtime+size before hashing.
     """
     if not _BRIDGE:
         return None
 
-    query = "SELECT * FROM manifest WHERE file_path = :file_path AND device_id = :device_id"
+    # We use LIKE to find the path in the comma-separated string.
+    # The patterns handle: exact match, start of list, middle of list, end of list.
+    query = """
+    SELECT * FROM manifest 
+    WHERE device_id = :device_id 
+      AND (
+          file_path = :file_path 
+          OR file_path LIKE :file_path || ',%' 
+          OR file_path LIKE '%, ' || :file_path || ',%' 
+          OR file_path LIKE '%, ' || :file_path
+          OR file_path LIKE '%,' || :file_path || ',%'
+          OR file_path LIKE '%,' || :file_path
+      )
+    """
     rows = _BRIDGE.query_local(query, {"file_path": file_path, "device_id": device_id})
     return _row_to_dict(rows[0]) if rows else None
 
@@ -159,6 +188,92 @@ def search_by_path(term: str) -> list[dict]:
 
 # ── Write operations ──────────────────────────────────────────────────────────
 
+def enqueue_file(
+    file_path: str,
+    device_id: str,
+    size: int,
+    mtime: float,
+    sha256: str,
+) -> None:
+    """Add a file to the upload queue using the bridge's insert/update logic."""
+    if not _BRIDGE:
+        return
+
+    data = {
+        "file_path": file_path,
+        "device_id": device_id,
+        "size": size,
+        "mtime": mtime,
+        "sha256": sha256,
+        "queued_at": time.time()
+    }
+
+    # Check if already in queue to decide between insert and update
+    if get_queued_by_path(file_path, device_id):
+        _BRIDGE.update_row("upload_queue", data, {"file_path": file_path, "device_id": device_id})
+    else:
+        _BRIDGE.insert_row("upload_queue", data)
+
+
+def get_queue() -> list[dict]:
+    """Fetch all files currently in the upload queue."""
+    if not _BRIDGE:
+        return []
+
+    query = "SELECT * FROM upload_queue ORDER BY queued_at ASC"
+    rows = _BRIDGE.query_local(query)
+    return [dict(r._mapping) for r in rows]
+
+
+def get_queued_by_path(file_path: str, device_id: str) -> Optional[dict]:
+    """
+    Check if a file is already in the upload queue on a specific device.
+    Returns dict or None if not found.
+    Used by scanner to prevent re-hashing queued files.
+    """
+    if not _BRIDGE:
+        return None
+
+    query = "SELECT * FROM upload_queue WHERE file_path = :file_path AND device_id = :device_id"
+    rows = _BRIDGE.query_local(query, {"file_path": file_path, "device_id": device_id})
+    return _row_to_dict(rows[0]) if rows else None
+
+
+def remove_from_queue(file_path: str, device_id: str) -> None:
+    """Remove a file from the upload queue after successful upload."""
+    if not _BRIDGE:
+        return
+
+    query = "DELETE FROM upload_queue WHERE file_path = :file_path AND device_id = :device_id"
+    _BRIDGE.execute_on_all(query, {"file_path": file_path, "device_id": device_id})
+
+
+def append_duplicate_path(sha256: str, new_path: str) -> bool:
+    """
+    Find a record by SHA-256 and append the new_path to its file_path column.
+    Returns True if a record was found and updated.
+    """
+    if not _BRIDGE:
+        return False
+
+    # Get the existing record
+    existing = get_by_sha256(sha256)
+    if not existing:
+        return False
+
+    old_paths = existing["file_path"]
+    
+    # Avoid duplicates within the same cell
+    if new_path in [p.strip() for p in old_paths.split(",")]:
+        return True
+
+    updated_paths = f"{old_paths}, {new_path}"
+    
+    # Use bridge.update_row to ensure updated_at is handled
+    _BRIDGE.update_row("manifest", {"file_path": updated_paths}, {"sha256": sha256})
+    return True
+
+
 def upsert(
     file_path: str,
     device_id: str,
@@ -174,47 +289,31 @@ def upsert(
     if not _BRIDGE:
         return
 
-    uploaded_at = time.time()
-
-    query = """
-    INSERT INTO manifest
-        (file_path, device_id, size, mtime, sha256, telegram_msg_id, uploaded_at)
-    VALUES (:file_path, :device_id, :size, :mtime, :sha256, :telegram_msg_id, :uploaded_at)
-    ON CONFLICT(file_path, device_id) DO UPDATE SET
-        size            = EXCLUDED.size,
-        mtime           = EXCLUDED.mtime,
-        sha256          = EXCLUDED.sha256,
-        telegram_msg_id = EXCLUDED.telegram_msg_id,
-        uploaded_at     = EXCLUDED.uploaded_at
-    """
-
-    _BRIDGE.execute_on_all(query, {
+    data = {
         "file_path": file_path,
         "device_id": device_id,
         "size": size,
         "mtime": mtime,
         "sha256": sha256,
         "telegram_msg_id": telegram_msg_id,
-        "uploaded_at": uploaded_at
-    })
+        "uploaded_at": time.time()
+    }
+
+    # Use bridge methods for automatic updated_at handling
+    if get_by_path(file_path, device_id):
+        _BRIDGE.update_row("manifest", data, {"file_path": file_path, "device_id": device_id})
+    else:
+        _BRIDGE.insert_row("manifest", data)
 
 
 def insert_row(row: dict) -> None:
     """
     Insert a raw row dict (e.g. received from online DB during sync).
-    Skips if the exact (file_path, device_id) already exists locally.
+    Uses bridge.insert_row to ensure updated_at is handled.
     """
     if not _BRIDGE:
         return
-
-    query = """
-    INSERT INTO manifest
-        (file_path, device_id, size, mtime, sha256, telegram_msg_id, uploaded_at)
-    VALUES (:file_path, :device_id, :size, :mtime, :sha256, :telegram_msg_id, :uploaded_at)
-    ON CONFLICT (file_path, device_id) DO NOTHING
-    """
-
-    _BRIDGE.execute_on_all(query, row)
+    _BRIDGE.insert_row("manifest", row)
 
 
 def drop_and_recreate() -> None:
@@ -225,7 +324,9 @@ def drop_and_recreate() -> None:
         return
 
     _BRIDGE.execute_on_all("DROP TABLE IF EXISTS manifest")
+    _BRIDGE.execute_on_all("DROP TABLE IF EXISTS upload_queue")
     _BRIDGE.execute_on_all(_CREATE_TABLE)
+    _BRIDGE.execute_on_all(_CREATE_QUEUE_TABLE)
     _BRIDGE.execute_on_all(_CREATE_INDEX_SHA)
     _BRIDGE.execute_on_all(_CREATE_INDEX_PATH)
 
